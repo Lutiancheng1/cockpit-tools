@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::modules;
 use chrono::{TimeZone, Utc};
+use rayon::prelude::*;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
@@ -371,6 +372,163 @@ pub fn repair_session_visibility_across_instances(
 pub fn repair_session_visibility_quick_across_instances(
 ) -> Result<CodexSessionVisibilityRepairSummary, String> {
     repair_session_visibility_auto_across_instances(CodexSessionVisibilityAutoRepairMode::Current)
+}
+
+/// 切号后统一 provider 用：所有 instance 改 SQLite + 可选仅 __default__ 改 rollout 文件
+///
+/// 设计：
+/// - 第一步：所有 instance 改 SQLite thread.model_provider
+/// - 第二步（如果 unify_rollout）：仅 __default__ 改 rollout 文件
+///
+/// 第二步只对 __default__ 改 rollout，因为：
+/// 1. cli-* 中转实例是独立 user data dir，它们的 rollout 不需要同步到 OAuth 主号的 provider
+/// 2. 改 rollout 耗时长，限制到 __default__ 可以减少 hook 延迟
+pub fn repair_session_visibility_unify_provider_for_switch(
+    unify_rollout: bool,
+) -> Result<CodexSessionVisibilityRepairSummary, String> {
+    let started = std::time::Instant::now();
+    let mut all_default_only = HashSet::new();
+    all_default_only.insert(DEFAULT_INSTANCE_ID.to_string());
+
+    // 第一步：所有 instance 改 SQLite（轻量、保持原行为）
+    let sqlite_options = CodexSessionVisibilityRepairOptions {
+        mode: CodexSessionVisibilityRepairMode::Quick,
+        repair_rollout: false,
+        rewrite_all_session_meta: false,
+        sqlite_scope: SqliteRepairScope::OfficialStateDbs,
+        repair_sqlite_timestamps: false,
+        collect_rollout_thread_facts: false,
+        repair_session_index: false,
+        update_existing_session_index_entries: false,
+        rebuild_metadata: false,
+    };
+    let sqlite_selection = RepairTargetSelection::default();
+    let sqlite_summary = repair_session_visibility_across_instances_with_options(
+        sqlite_options,
+        None,
+        None,
+        sqlite_selection,
+    )?;
+
+    // 第二步（可选）：仅 __default__ 改 rollout + sqlite
+    let (rollout_summary, rollout_elapsed_ms) = if unify_rollout {
+        let rollout_options = CodexSessionVisibilityRepairOptions {
+            mode: CodexSessionVisibilityRepairMode::Quick,
+            repair_rollout: true,
+            rewrite_all_session_meta: false,
+            sqlite_scope: SqliteRepairScope::OfficialStateDbs,
+            repair_sqlite_timestamps: false,
+            collect_rollout_thread_facts: false,
+            repair_session_index: false,
+            update_existing_session_index_entries: false,
+            rebuild_metadata: false,
+        };
+        let rollout_selection = RepairTargetSelection {
+            target_provider: None,
+            session_ids: None,
+            instance_ids: Some(all_default_only),
+        };
+        let rollout_started = std::time::Instant::now();
+        let summary =
+            repair_session_visibility_across_instances_with_options(
+                rollout_options,
+                None,
+                None,
+                rollout_selection,
+            )?;
+        (Some(summary), rollout_started.elapsed().as_millis())
+    } else {
+        (None, 0u128)
+    };
+
+    let total_elapsed_ms = started.elapsed().as_millis();
+
+    // 合并 summary
+    let merged = match rollout_summary {
+        Some(rollout) => merge_repair_summaries(&sqlite_summary, &rollout),
+        None => sqlite_summary,
+    };
+
+    modules::logger::log_info(&format!(
+        "[Codex Session Visibility] switch unify finished: instances={}, mutated_instances={}, sqlite_rows={}, rollout_files={}, rollout_elapsed_ms={}, total_elapsed_ms={}",
+        merged.instance_count,
+        merged.mutated_instance_count,
+        merged.updated_sqlite_row_count,
+        merged.changed_rollout_file_count,
+        rollout_elapsed_ms,
+        total_elapsed_ms
+    ));
+
+    Ok(merged)
+}
+
+fn merge_repair_summaries(
+    a: &CodexSessionVisibilityRepairSummary,
+    b: &CodexSessionVisibilityRepairSummary,
+) -> CodexSessionVisibilityRepairSummary {
+    // items: a 的全部 + b 中 instance_id 已在 a 中出现过的更新，否则追加
+    let mut items: Vec<CodexSessionVisibilityRepairItem> = a.items.clone();
+    for b_item in &b.items {
+        if let Some(existing) = items
+            .iter_mut()
+            .find(|item| item.instance_id == b_item.instance_id)
+        {
+            // 合并同一个 instance 的计数
+            existing.changed_rollout_file_count += b_item.changed_rollout_file_count;
+            existing.updated_sqlite_row_count += b_item.updated_sqlite_row_count;
+            existing.updated_sqlite_timestamp_row_count +=
+                b_item.updated_sqlite_timestamp_row_count;
+            existing.added_session_index_entry_count += b_item.added_session_index_entry_count;
+            existing.updated_session_index_entry_count +=
+                b_item.updated_session_index_entry_count;
+            existing.metadata_rebuild_failed |= b_item.metadata_rebuild_failed;
+            if existing.backup_dir.is_none() {
+                existing.backup_dir = b_item.backup_dir.clone();
+            }
+        } else {
+            items.push(b_item.clone());
+        }
+    }
+    let mut backup_dirs = a.backup_dirs.clone();
+    for dir in &b.backup_dirs {
+        if !backup_dirs.contains(dir) {
+            backup_dirs.push(dir.clone());
+        }
+    }
+    let instance_count = items.len();
+    let mutated_instance_count = items
+        .iter()
+        .filter(|item| {
+            item.changed_rollout_file_count > 0
+                || item.updated_sqlite_row_count > 0
+                || item.updated_sqlite_timestamp_row_count > 0
+                || item.added_session_index_entry_count > 0
+                || item.updated_session_index_entry_count > 0
+        })
+        .count();
+    CodexSessionVisibilityRepairSummary {
+        instance_count,
+        mutated_instance_count,
+        changed_rollout_file_count: a.changed_rollout_file_count + b.changed_rollout_file_count,
+        updated_sqlite_row_count: a.updated_sqlite_row_count + b.updated_sqlite_row_count,
+        updated_sqlite_timestamp_row_count: a.updated_sqlite_timestamp_row_count
+            + b.updated_sqlite_timestamp_row_count,
+        added_session_index_entry_count: a.added_session_index_entry_count
+            + b.added_session_index_entry_count,
+        updated_session_index_entry_count: a.updated_session_index_entry_count
+            + b.updated_session_index_entry_count,
+        skipped_sqlite_file_count: a.skipped_sqlite_file_count + b.skipped_sqlite_file_count,
+        metadata_rebuild_failed_count: a.metadata_rebuild_failed_count
+            + b.metadata_rebuild_failed_count,
+        items,
+        backup_dirs,
+        message: format!(
+            "已合并切换后统一修复: {} 个实例；SQLite 行 {}, rollout 文件 {}",
+            instance_count,
+            a.updated_sqlite_row_count + b.updated_sqlite_row_count,
+            a.changed_rollout_file_count + b.changed_rollout_file_count
+        ),
+    }
 }
 
 pub fn repair_session_visibility_auto_across_instances(
@@ -1033,26 +1191,54 @@ fn repair_single_instance_with_progress(
         0
     };
     let rollout_total = rollout_changes.len();
-    for (rollout_index, change) in rollout_changes.iter().enumerate() {
-        report_repair_progress(
-            progress_reporter,
-            run_id,
-            options,
-            "write_rollout_files",
-            instance_progress_percent_between(
-                instance_index,
-                total_instances,
-                4,
-                5,
-                8,
-                rollout_index + 1,
-                rollout_total,
-            ),
-            rollout_index + 1,
+    // 报告"开始"：progress_reporter 不是 Sync，所以并行循环里不调用，改为开始/结束两点报告
+    report_repair_progress(
+        progress_reporter,
+        run_id,
+        options,
+        "write_rollout_files",
+        instance_progress_percent_between(
+            instance_index,
+            total_instances,
+            4,
+            5,
+            8,
+            1,
+            rollout_total.max(1),
+        ),
+        0,
+        rollout_total,
+        Some(instance),
+    );
+    // 并行写入 rollout 文件：每个文件独立 IO，并行可显著加速
+    let write_errors: Vec<String> = rollout_changes
+        .par_iter()
+        .filter_map(|change| match rewrite_rollout_provider(change) {
+            Ok(()) => None,
+            Err(e) => Some(e),
+        })
+        .collect();
+    // 报告"完成"
+    report_repair_progress(
+        progress_reporter,
+        run_id,
+        options,
+        "write_rollout_files",
+        instance_progress_percent_between(
+            instance_index,
+            total_instances,
+            4,
+            5,
+            8,
             rollout_total,
-            Some(instance),
-        );
-        rewrite_rollout_provider(change)?;
+            rollout_total.max(1),
+        ),
+        rollout_total,
+        rollout_total,
+        Some(instance),
+    );
+    if let Some(first_error) = write_errors.into_iter().next() {
+        return Err(first_error);
     }
     let sqlite_timestamp_rows_updated = if update_sqlite_timestamps {
         report_repair_progress(
@@ -1447,51 +1633,81 @@ fn collect_rollout_provider_changes(
             HashMap::new()
         }
     };
-    let mut changes = Vec::new();
 
+    // 并行收集：每个 sessions 子目录独立扫描
+    let mut all_paths: Vec<PathBuf> = Vec::new();
     for dir_name in SESSION_DIRS {
         let root_dir = data_dir.join(dir_name);
         if !root_dir.exists() {
             continue;
         }
         let rollout_paths = list_rollout_files(&root_dir)?;
-        for rollout_path in rollout_paths {
+        all_paths.extend(rollout_paths);
+    }
+
+    let mut changes: Vec<RolloutProviderChange> = all_paths
+        .par_iter()
+        .filter_map(|rollout_path| {
             let rewrite = if options.rewrite_all_session_meta {
-                let content = fs::read_to_string(&rollout_path).map_err(|error| {
-                    format!(
-                        "读取 rollout 文件失败 ({}): {}",
-                        rollout_path.display(),
-                        error
-                    )
-                })?;
-                rewrite_rollout_session_meta_providers(&content, target_provider)?
+                let content = match fs::read_to_string(rollout_path) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        modules::logger::log_warn(&format!(
+                            "读取 rollout 文件失败 ({}): {}",
+                            rollout_path.display(),
+                            error
+                        ));
+                        return None;
+                    }
+                };
+                match rewrite_rollout_session_meta_providers(&content, target_provider) {
+                    Ok(r) => r,
+                    Err(error) => {
+                        modules::logger::log_warn(&format!(
+                            "解析 rollout session_meta 失败 ({}): {}",
+                            rollout_path.display(),
+                            error
+                        ));
+                        return None;
+                    }
+                }
             } else {
-                rewrite_rollout_first_session_meta_provider(&rollout_path, target_provider)?
+                match rewrite_rollout_first_session_meta_provider(rollout_path, target_provider) {
+                    Ok(r) => r,
+                    Err(error) => {
+                        modules::logger::log_warn(&format!(
+                            "解析 rollout 第一个 session_meta 失败 ({}): {}",
+                            rollout_path.display(),
+                            error
+                        ));
+                        return None;
+                    }
+                }
             };
             if rewrite.session_meta_count == 0 {
-                continue;
+                return None;
             }
             let session_id = rewrite.thread_id.clone();
             if let Some(session_id) = session_id.as_deref() {
                 if !selection.includes_session_id(session_id) {
-                    continue;
+                    return None;
                 }
             } else if selection.has_session_filter() {
-                continue;
+                return None;
             }
             let fallback_modified_ms =
-                modules::codex_session_file_time::read_modified_time(&rollout_path)
+                modules::codex_session_file_time::read_modified_time(rollout_path)
                     .and_then(|value| value.duration_since(UNIX_EPOCH).ok())
                     .map(|value| value.as_millis() as i128);
             let target_modified_at = resolve_target_modified_at_ms(
                 session_id.as_deref(),
                 &session_index_map,
-                &rollout_path,
+                rollout_path,
                 fallback_modified_ms,
             )
             .and_then(modules::codex_session_file_time::system_time_from_unix_millis);
             let current_modified_at =
-                modules::codex_session_file_time::read_modified_time(&rollout_path);
+                modules::codex_session_file_time::read_modified_time(rollout_path);
             let provider_matches = !rewrite.rewrite_needed;
             let modified_time_matches = target_modified_at.is_none()
                 || modules::codex_session_file_time::same_modified_time_millis(
@@ -1499,20 +1715,27 @@ fn collect_rollout_provider_changes(
                     target_modified_at,
                 );
             if provider_matches && modified_time_matches {
-                continue;
+                return None;
             }
 
-            let relative_path = rollout_path
-                .strip_prefix(data_dir)
-                .map_err(|_| format!("无法计算 rollout 相对路径: {}", rollout_path.display()))?;
-            changes.push(RolloutProviderChange {
-                relative_path: relative_path.to_path_buf(),
-                absolute_path: rollout_path,
+            let relative_path = match rollout_path.strip_prefix(data_dir) {
+                Ok(path) => path.to_path_buf(),
+                Err(_) => {
+                    modules::logger::log_warn(&format!(
+                        "无法计算 rollout 相对路径: {}",
+                        rollout_path.display()
+                    ));
+                    return None;
+                }
+            };
+            Some(RolloutProviderChange {
+                relative_path,
+                absolute_path: rollout_path.clone(),
                 updated_content: rewrite.updated_content,
                 target_modified_at,
-            });
-        }
-    }
+            })
+        })
+        .collect();
 
     changes.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(changes)

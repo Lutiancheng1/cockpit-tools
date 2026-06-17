@@ -283,6 +283,18 @@ pub struct UserConfig {
     /// 切换 Codex 时是否自动重启指定应用
     #[serde(default = "default_codex_restart_specified_app_on_switch")]
     pub codex_restart_specified_app_on_switch: bool,
+    /// 切换 Codex 时是否自动统一 SQLite 会话索引的 model_provider
+    /// 默认 true：每次切号完成后，会把所有 instance 的 state_5.sqlite 里
+    /// thread.model_provider 改成当前 config.toml 里的 model_provider，
+    /// 让当前账号能看到所有历史 thread。
+    #[serde(default = "default_codex_auto_unify_thread_provider_on_switch")]
+    pub codex_auto_unify_thread_provider_on_switch: bool,
+    /// 切换 Codex 时是否同时改写 __default__ instance 的 rollout 文件
+    /// 默认 true：仅对默认 instance（~/.codex）改 rollout 文件里的
+    /// session_meta.model_provider，避免 Codex 下次 sync 时把 SQLite 改动覆盖回原值。
+    /// cli-* 中转实例的 rollout 不会被动到。
+    #[serde(default = "default_codex_auto_unify_rollout_provider_on_switch")]
+    pub codex_auto_unify_rollout_provider_on_switch: bool,
     /// 是否在 Codex 总览中显示 API 服务入口
     #[serde(default = "default_codex_local_access_entry_visible")]
     pub codex_local_access_entry_visible: bool,
@@ -733,6 +745,12 @@ fn default_codex_launch_on_switch() -> bool {
 fn default_codex_restart_specified_app_on_switch() -> bool {
     false
 }
+fn default_codex_auto_unify_thread_provider_on_switch() -> bool {
+    true
+}
+fn default_codex_auto_unify_rollout_provider_on_switch() -> bool {
+    true
+}
 fn default_codex_local_access_entry_visible() -> bool {
     true
 }
@@ -959,6 +977,10 @@ impl Default for UserConfig {
             openclaw_auth_overwrite_on_switch: default_openclaw_auth_overwrite_on_switch(),
             codex_launch_on_switch: default_codex_launch_on_switch(),
             codex_restart_specified_app_on_switch: default_codex_restart_specified_app_on_switch(),
+            codex_auto_unify_thread_provider_on_switch:
+                default_codex_auto_unify_thread_provider_on_switch(),
+            codex_auto_unify_rollout_provider_on_switch:
+                default_codex_auto_unify_rollout_provider_on_switch(),
             codex_local_access_entry_visible: default_codex_local_access_entry_visible(),
             top_right_ad_visible: default_top_right_ad_visible(),
             antigravity_dual_switch_no_restart_enabled:

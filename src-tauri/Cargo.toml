@@ -64,6 +64,7 @@ urlencoding = "2.1"
 lazy_static = "1.5"
 trash = "5"
 reqwest_dav = "0.3.3"
+rayon = "1.10"
 
 # VS Code Copilot token injection (Windows only)
 aes-gcm = "0.10"

@@ -346,6 +346,48 @@ pub async fn switch_codex_account(
         flow_started.elapsed().as_millis()
     ));
 
+    // 切号后自动统一 SQLite 会话索引的 model_provider
+    // 行为：把所有 instance 的 state_5.sqlite 里 thread.model_provider
+    // 改成当前 ~/.codex 指向的 profile 下 config.toml 里的 model_provider。
+    // 同时（如果开启 rollout 改写）只对 __default__ instance 改 rollout 文件
+    // 里的 session_meta.model_provider，避免 Codex 下次 sync 把 SQLite 改动覆盖。
+    // 可通过 UserConfig.codex_auto_unify_thread_provider_on_switch 和
+    // codex_auto_unify_rollout_provider_on_switch 分别关闭。
+    let user_config = config::get_user_config();
+    if user_config.codex_auto_unify_thread_provider_on_switch {
+        let auto_unify_started = Instant::now();
+        match codex_session_visibility::repair_session_visibility_unify_provider_for_switch(
+            user_config.codex_auto_unify_rollout_provider_on_switch,
+        ) {
+            Ok(summary) => {
+                logger::log_info(&format!(
+                    "[Codex Switch][Backend] auto-unify sqlite thread provider finished: account_id={}, unify_rollout={}, instances={}, mutated_instances={}, sqlite_rows={}, rollout_files={}, elapsed_ms={}, message={}",
+                    account_id,
+                    user_config.codex_auto_unify_rollout_provider_on_switch,
+                    summary.instance_count,
+                    summary.mutated_instance_count,
+                    summary.updated_sqlite_row_count,
+                    summary.changed_rollout_file_count,
+                    auto_unify_started.elapsed().as_millis(),
+                    summary.message
+                ));
+            }
+            Err(error) => {
+                logger::log_warn(&format!(
+                    "[Codex Switch][Backend] auto-unify sqlite thread provider failed: account_id={}, elapsed_ms={}, error={}",
+                    account_id,
+                    auto_unify_started.elapsed().as_millis(),
+                    error
+                ));
+            }
+        }
+    } else {
+        logger::log_info(&format!(
+            "[Codex Switch][Backend] auto-unify sqlite thread provider skipped: account_id={}, reason=user_disabled",
+            account_id
+        ));
+    }
+
     // 同步更新 Codex 默认实例的绑定账号（不同步到 Antigravity，因为账号体系不同）
     let default_settings_started = Instant::now();
     if let Err(e) = crate::modules::codex_instance::update_default_settings(
@@ -371,8 +413,6 @@ pub async fn switch_codex_account(
         default_settings_started.elapsed().as_millis(),
         flow_started.elapsed().as_millis()
     ));
-
-    let user_config = config::get_user_config();
 
     let mut opencode_updated = false;
     if user_config.opencode_auth_overwrite_on_switch {
@@ -2182,6 +2222,37 @@ pub async fn codex_local_access_activate(
     ));
 
     let user_config = config::get_user_config();
+
+    if user_config.codex_auto_unify_thread_provider_on_switch {
+        let auto_unify_started = Instant::now();
+        match codex_session_visibility::repair_session_visibility_unify_provider_for_switch(
+            user_config.codex_auto_unify_rollout_provider_on_switch,
+        ) {
+            Ok(summary) => {
+                logger::log_info(&format!(
+                    "[Codex API Service Switch][Backend] auto-unify sqlite thread provider finished: unify_rollout={}, instances={}, mutated_instances={}, sqlite_rows={}, rollout_files={}, elapsed_ms={}, message={}",
+                    user_config.codex_auto_unify_rollout_provider_on_switch,
+                    summary.instance_count,
+                    summary.mutated_instance_count,
+                    summary.updated_sqlite_row_count,
+                    summary.changed_rollout_file_count,
+                    auto_unify_started.elapsed().as_millis(),
+                    summary.message
+                ));
+            }
+            Err(error) => {
+                logger::log_warn(&format!(
+                    "[Codex API Service Switch][Backend] auto-unify sqlite thread provider failed: elapsed_ms={}, error={}",
+                    auto_unify_started.elapsed().as_millis(),
+                    error
+                ));
+            }
+        }
+    } else {
+        logger::log_info(
+            "[Codex API Service Switch][Backend] auto-unify sqlite thread provider skipped: reason=user_disabled",
+        );
+    }
 
     logger::log_info("API 服务启动模式下跳过 OpenCode / OpenClaw OAuth 同步");
 
